@@ -76,6 +76,25 @@ class Settings(BaseSettings):
         description="研究阶段是否用 LLM Tool Calling Agent（False 则回退确定性流水线，便于对比评估）",
     )
 
+    # ---- 结构化行程 + 约束校验（规划/校验/修订闭环）----
+    plan_verify_enabled: bool = Field(
+        default=False,
+        description=(
+            "是否启用结构化行程与约束校验闭环（规划→校验→修订→渲染）。"
+            "关闭时走旧版 synthesize 直出 Markdown 的路径"
+        ),
+    )
+    plan_llm_enabled: bool = Field(
+        default=True,
+        description="规划节点是否调用 LLM 生成结构化行程；False 时用规则拼装（离线可跑）",
+    )
+    plan_max_revise_rounds: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        description="校验未通过时的最大修订轮次（0 表示只校验不修订）",
+    )
+
     log_level: str = Field(default="INFO", description="日志级别")
 
 

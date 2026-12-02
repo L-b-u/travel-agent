@@ -2,6 +2,7 @@
 
 from app.core.travel.agents.budget_estimator import estimate_budget_node
 from app.core.travel.agents.itinerary_synthesizer import synthesize_node
+from app.core.travel.agents.planner import plan_node, render_node
 from app.core.travel.agents.preference_collector import collect_preferences_node
 from app.core.travel.agents.research_agent import research_node
 from app.core.travel.agents.safety_reviewer import safety_review_node
@@ -14,4 +15,6 @@ __all__ = [
     "estimate_budget_node",
     "synthesize_node",
     "safety_review_node",
+    "plan_node",
+    "render_node",
 ]

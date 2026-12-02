@@ -44,7 +44,10 @@ frontend = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+# 把项目根目录加入 sys.path：未执行 pip install -e . 时也能 import app
+pythonpath = ["."]
 
 [tool.setuptools.packages.find]
 where = ["."]

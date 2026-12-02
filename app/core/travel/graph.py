@@ -23,25 +23,40 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
 from langgraph.types import Command, interrupt
 from loguru import logger
 
+from app.config import get_settings
 from app.core.travel.agents import (
     check_weather_node,
     collect_preferences_node,
     estimate_budget_node,
+    plan_node,
+    render_node,
     research_node,
     safety_review_node,
     synthesize_node,
 )
 from app.core.travel.agents.safety_reviewer import input_guard_node
+from app.core.travel.plan import Plan
 from app.core.travel.state import TravelState
+from app.core.travel.verifier import verify_plan
 
 
-def build_travel_graph() -> StateGraph:
-    """构建 Travel Agent 的 LangGraph 状态图（MemorySaver 按 thread_id 隔离会话）。"""
+def build_travel_graph(use_structured_planning: bool | None = None) -> StateGraph:
+    """构建 Travel Agent 的 LangGraph 状态图（MemorySaver 按 thread_id 隔离会话）。
+
+    Args:
+        use_structured_planning: 是否启用「结构化行程 → 约束校验 → 修订」闭环；
+            缺省读取配置 ``plan_verify_enabled``。关闭时保持旧版直线流程
+            （synthesize 直出 Markdown），方便与实验基线对照。
+    """
+    if use_structured_planning is None:
+        use_structured_planning = get_settings().plan_verify_enabled
+
     workflow = StateGraph(TravelState)
 
     # ---- 添加节点 ----
@@ -50,9 +65,16 @@ def build_travel_graph() -> StateGraph:
     workflow.add_node("research", research_node)
     workflow.add_node("check_weather", check_weather_node)
     workflow.add_node("estimate_budget", estimate_budget_node)
-    workflow.add_node("synthesize", synthesize_node)
     workflow.add_node("safety_review", safety_review_node)
     workflow.add_node("human_gate", human_gate_node)
+    workflow.add_node("clarify", clarify_node)
+
+    if use_structured_planning:
+        workflow.add_node("plan", plan_node)
+        workflow.add_node("verify", verify_node)
+        workflow.add_node("render", render_node)
+    else:
+        workflow.add_node("synthesize", synthesize_node)
 
     # ---- 设置边 ----
     workflow.set_entry_point("input_guard")
@@ -64,19 +86,33 @@ def build_travel_graph() -> StateGraph:
         {"gate": "human_gate", "plan": "collect_preferences"},
     )
 
-    # 规划主链路：偏好 → 研究（Tool Calling）→ 天气/预算并行 → 合成 → 输出侧审查
+    # 规划主链路：偏好 → 研究（Tool Calling）→ 天气/预算并行 → 合成
     workflow.add_conditional_edges(
         "collect_preferences",
         _route_after_preferences,
         {"research": "research", "clarify": "clarify"},
     )
-    workflow.add_node("clarify", clarify_node)
     workflow.add_edge("clarify", END)
     workflow.add_edge("research", "check_weather")
     workflow.add_edge("research", "estimate_budget")
-    workflow.add_edge("check_weather", "synthesize")
-    workflow.add_edge("estimate_budget", "synthesize")
-    workflow.add_edge("synthesize", "safety_review")
+
+    if use_structured_planning:
+        # 结构化路径：规划 → 校验 →（未通过则回到规划修订）→ 渲染
+        workflow.add_edge("check_weather", "plan")
+        workflow.add_edge("estimate_budget", "plan")
+        workflow.add_edge("plan", "verify")
+        workflow.add_conditional_edges(
+            "verify",
+            _route_after_verify,
+            {"revise": "plan", "render": "render"},
+        )
+        workflow.add_edge("render", "safety_review")
+    else:
+        # 旧版路径：LLM 直出 Markdown
+        workflow.add_edge("check_weather", "synthesize")
+        workflow.add_edge("estimate_budget", "synthesize")
+        workflow.add_edge("synthesize", "safety_review")
+
     workflow.add_conditional_edges(
         "safety_review",
         _route_after_safety,
@@ -93,8 +129,42 @@ def build_travel_graph() -> StateGraph:
     memory = MemorySaver()
     graph = workflow.compile(checkpointer=memory)
 
-    logger.info("Travel Agent LangGraph 编译完成")
+    logger.info(
+        "Travel Agent LangGraph 编译完成（结构化规划={}）",
+        "开启" if use_structured_planning else "关闭",
+    )
     return graph
+
+
+async def verify_node(
+    state: TravelState, config: RunnableConfig = None
+) -> dict[str, Any]:
+    """校验节点：对结构化行程做确定性约束检查，结果供条件边与修订节点使用。
+
+    注：LangGraph 按注解字符串校验 config 类型，此处的注解只能写 ``RunnableConfig``
+    （模块启用了 ``from __future__ import annotations``，``RunnableConfig | None``
+    会被当成字符串比对而告警）。
+    """
+    plan = Plan.from_dict(state.get("plan") or {})
+    prefs = state.get("preferences", {}) or {}
+    budget_limit = float(prefs.get("budget") or 0) or None
+
+    result = verify_plan(
+        plan,
+        candidates=state.get("pois") or [],
+        routes=state.get("routes") or [],
+        budget_limit=budget_limit,
+    )
+
+    rounds = int(state.get("revision_round", 0) or 0)
+    logger.info(
+        "行程校验（第 {} 轮）: 错误 {} 条, 提醒 {} 条, 通过={}",
+        rounds, len(result.errors), len(result.warnings), result.passed,
+    )
+    return {
+        "verify_result": result.to_dict(),
+        "revision_round": rounds + 1,
+    }
 
 
 def _route_after_input_guard(state: TravelState) -> str:
@@ -139,6 +209,20 @@ async def clarify_node(state: TravelState) -> dict[str, Any]:
 def _route_after_safety(state: TravelState) -> str:
     """输出侧审查后的路由：有需确认项则进人工门。"""
     return "gate" if state.get("requires_confirmation") else "end"
+
+
+def _route_after_verify(state: TravelState) -> str:
+    """校验后的路由：通过则渲染；未通过且未达轮次上限则回到规划修订。
+
+    ``revision_round`` 是已完成的规划轮次，``plan_max_revise_rounds`` 是允许的
+    额外修订次数，因此总规划轮次为 ``1 + plan_max_revise_rounds``。
+    """
+    result = state.get("verify_result") or {}
+    if result.get("passed"):
+        return "render"
+    rounds = int(state.get("revision_round", 0) or 0)
+    max_rounds = get_settings().plan_max_revise_rounds
+    return "revise" if rounds <= max_rounds else "render"
 
 
 def _route_after_gate(state: TravelState) -> str:
@@ -225,11 +309,11 @@ async def human_gate_node(state: TravelState) -> dict[str, Any]:
 _travel_graph: StateGraph | None = None
 
 
-def get_travel_graph() -> StateGraph:
-    """获取 Travel Agent 图单例。"""
+def get_travel_graph(use_structured_planning: bool | None = None) -> StateGraph:
+    """获取 Travel Agent 图单例（首次构建时决定是否启用结构化规划）。"""
     global _travel_graph
     if _travel_graph is None:
-        _travel_graph = build_travel_graph()
+        _travel_graph = build_travel_graph(use_structured_planning)
     return _travel_graph
 
 
@@ -282,6 +366,10 @@ async def run_travel_agent(
         "weather": [],
         "budget": {},
         "itinerary": "",
+        "plan": {},
+        "plan_meta": {},
+        "verify_result": {},
+        "revision_round": 0,
         "safety_result": {},
         "requires_confirmation": False,
         "confirmation_items": [],

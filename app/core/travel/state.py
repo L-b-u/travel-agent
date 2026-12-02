@@ -85,6 +85,12 @@ class TravelState(TypedDict, total=False):
     # ---- 最终行程 ----
     itinerary: str
 
+    # ---- 结构化行程与约束校验（规划 → 校验 → 修订 闭环）----
+    plan: dict[str, Any]           # 结构化行程（Plan.to_dict 的结果）
+    plan_meta: dict[str, Any]      # 生成模式（llm/deterministic）、轮次、耗时
+    verify_result: dict[str, Any]  # 最近一轮校验结果（VerifyResult.to_dict）
+    revision_round: int            # 已完成的规划轮次（0 表示尚未规划）
+
     # ---- 安全审查 ----
     safety_result: dict[str, Any]
 
